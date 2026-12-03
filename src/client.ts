@@ -6,6 +6,50 @@ import { Account, Store, accountKey } from "./store.js";
 
 const REFRESH_MARGIN_MS = 120_000;
 
+/**
+ * Refresh one account's access token under the store lock and save the result. X refresh
+ * tokens are single use: once X answers, the old one is dead, so the new pair must reach the
+ * store or the account has to be authorized again. `seen` is the access token the caller found
+ * stale; if another caller already replaced it, its fresh token is returned without a refresh.
+ */
+export async function refreshStoredAccount(
+  cfg: Config,
+  store: Store,
+  key: string,
+  seen: string,
+  force: boolean,
+): Promise<string> {
+  return store.withLock(async () => {
+    const data = await store.read();
+    const cur = data.accounts[key];
+    if (!cur) throw new Error(`Account "${key}" was removed`);
+    const fresh = Date.now() < cur.expires_at - REFRESH_MARGIN_MS;
+    if (fresh && (!force || cur.access_token !== seen)) return cur.access_token;
+    if (!cur.refresh_token) {
+      throw new Error(`Access token for @${cur.username} expired and no refresh token is stored; run add_account again.`);
+    }
+    let t;
+    try {
+      t = await refreshToken(cfg, cur.client_id, cur.refresh_token);
+    } catch (e) {
+      const status = (e as XApiError).status;
+      const rejected = status === 400 || status === 401;
+      throw new Error(
+        `Refreshing the token for @${cur.username} failed (${(e as Error).message}). ` +
+          (rejected
+            ? "X no longer accepts the stored refresh token; re-authorize with add_account."
+            : "This looks temporary; try again shortly."),
+      );
+    }
+    cur.access_token = t.access_token;
+    cur.refresh_token = t.refresh_token ?? cur.refresh_token;
+    cur.expires_at = Date.now() + (t.expires_in ?? 7200) * 1000;
+    if (t.scope) cur.scope = t.scope;
+    await store.write(data);
+    return cur.access_token;
+  });
+}
+
 export interface RequestOptions {
   query?: Record<string, string | number | undefined>;
   json?: unknown;
@@ -52,33 +96,10 @@ export class XClient {
   async getAccessToken(key: string, force = false): Promise<string> {
     const a = await this.getAccount(key);
     if (!force && Date.now() < a.expires_at - REFRESH_MARGIN_MS) return a.access_token;
-    return this.store.withLock(async () => {
-      // Another process may have refreshed while we waited for the lock.
-      const data = await this.store.read();
-      const cur = data.accounts[key];
-      if (!cur) throw new Error(`Account "${key}" was removed`);
-      if (cur.access_token !== a.access_token && Date.now() < cur.expires_at - REFRESH_MARGIN_MS) {
-        return cur.access_token;
-      }
-      if (!force && Date.now() < cur.expires_at - REFRESH_MARGIN_MS) return cur.access_token;
-      if (!cur.refresh_token) {
-        throw new Error(`Access token for @${cur.username} expired and no refresh token is stored; run add_account again.`);
-      }
-      let t;
-      try {
-        t = await refreshToken(this.cfg, cur.client_id, cur.refresh_token);
-      } catch (e) {
-        throw new Error(
-          `Refreshing the token for @${cur.username} failed (${(e as Error).message}). Re-authorize with add_account.`,
-        );
-      }
-      cur.access_token = t.access_token;
-      cur.refresh_token = t.refresh_token ?? cur.refresh_token;
-      cur.expires_at = Date.now() + (t.expires_in ?? 7200) * 1000;
-      if (t.scope) cur.scope = t.scope;
-      await this.store.write(data);
-      return cur.access_token;
-    });
+    // A store that can run the refresh itself (the remote Durable Object) does, so the rotated
+    // refresh token is saved even if the request that asked for it goes away mid-refresh.
+    if (this.store.refreshAccount) return this.store.refreshAccount(key, a.access_token, force);
+    return refreshStoredAccount(this.cfg, this.store, key, a.access_token, force);
   }
 
   async request<T = any>(

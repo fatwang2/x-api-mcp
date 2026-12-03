@@ -1,7 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
+import { refreshStoredAccount } from "../src/client.js";
 import type { WriteLog, WriteLogEntry } from "../src/server.js";
 import type { PendingAuth, Store, StoreData } from "../src/store.js";
 import type { Env } from "./env.js";
+import { remoteConfig } from "./settings.js";
 
 const LEASE_MS = 30_000;
 const WAIT_MS = 20_000;
@@ -100,6 +102,29 @@ export class XTokenStore extends DurableObject<Env> {
   async release(id: string): Promise<void> {
     if (this.lease?.id === id) this.lease = undefined;
   }
+
+  /**
+   * Refresh an account's token from inside the object. The call to X and the save of the
+   * rotated refresh token run here, not in the Worker request that asked, so a client that
+   * disconnects or times out mid-refresh can't leave X holding a token the store never saw.
+   */
+  async refreshAccount(key: string, seenAccessToken: string, force: boolean): Promise<string> {
+    const self: Store = {
+      read: () => this.read(),
+      write: (d) => this.write(d),
+      readPending: () => this.readPending(),
+      writePending: (p) => this.writePending(p),
+      withLock: async (fn) => {
+        const id = await this.acquire();
+        try {
+          return await fn();
+        } finally {
+          await this.release(id);
+        }
+      },
+    };
+    return refreshStoredAccount(remoteConfig(this.env), self, key, seenAccessToken, force);
+  }
 }
 
 /** Store (and write log) backed by the XTokenStore Durable Object, for use inside the Worker. */
@@ -132,6 +157,10 @@ export class DurableStore implements Store, WriteLog {
 
   async list(limit: number): Promise<WriteLogEntry[]> {
     return (await this.stub.listLog(limit)) as WriteLogEntry[];
+  }
+
+  async refreshAccount(key: string, seenAccessToken: string, force: boolean): Promise<string> {
+    return (await this.stub.refreshAccount(key, seenAccessToken, force)) as string;
   }
 
   async withLock<T>(fn: () => Promise<T>): Promise<T> {
