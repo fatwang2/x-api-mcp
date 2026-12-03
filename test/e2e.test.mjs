@@ -16,6 +16,7 @@ const validRefresh = new Map(); // refresh token -> username (rotated on use)
 let mock;
 const SCOPES = "tweet.read tweet.write tweet.moderate.write users.read follows.read follows.write like.read like.write bookmark.read bookmark.write mute.read mute.write block.read block.write list.read list.write dm.read dm.write media.write offline.access";
 let apiBase;
+let tokenEndpointDown = false;
 
 function readBody(req) {
   return new Promise((r) => {
@@ -45,6 +46,7 @@ before(async () => {
       res.end(JSON.stringify(obj));
     };
     if (url.pathname === "/2/oauth2/token") {
+      if (tokenEndpointDown) return json(503, { title: "Service Unavailable", status: 503 });
       const p = new URLSearchParams(body.toString());
       if (p.get("grant_type") === "authorization_code") {
         assert.ok(p.get("code_verifier")?.length >= 43);
@@ -195,6 +197,46 @@ test("concurrent refreshes from two clients use the refresh token only once", as
   const [t1, t2] = await Promise.all([a.client.getAccessToken("bob"), b.client.getAccessToken("bob")]);
   assert.equal(t1, t2);
   assert.equal(calls.filter((c) => c.path === "/2/oauth2/token").length - before, 1);
+});
+
+test("a failing token endpoint keeps the stored refresh token and says it is temporary", async () => {
+  const { client } = await setup();
+  const d = await client.store.read();
+  d.accounts.bob.expires_at = Date.now() - 1000;
+  await client.store.write(d);
+  const kept = d.accounts.bob.refresh_token;
+  tokenEndpointDown = true;
+  try {
+    await assert.rejects(client.getAccessToken("bob"), /temporary/);
+  } finally {
+    tokenEndpointDown = false;
+  }
+  assert.equal((await client.store.read()).accounts.bob.refresh_token, kept);
+  assert.ok(await client.getAccessToken("bob"));
+});
+
+test("a rejected refresh token asks for add_account", async () => {
+  const { client } = await setup();
+  const d = await client.store.read();
+  d.accounts.bob.expires_at = Date.now() - 1000;
+  validRefresh.delete(d.accounts.bob.refresh_token);
+  await client.store.write(d);
+  await assert.rejects(client.getAccessToken("bob"), /re-authorize with add_account/);
+  // Hand bob a working pair again for later tests.
+  validRefresh.set("rt-bob-again", "bob");
+  d.accounts.bob.refresh_token = "rt-bob-again";
+  await client.store.write(d);
+});
+
+test("the file lock is not removed by a holder that no longer owns it", async () => {
+  const { client } = await setup();
+  const lockFile = path.join(client.store.dir, "tokens.lock");
+  await client.store.withLock(async () => {
+    // Simulate another process taking over the lock while this holder is still running.
+    fs.writeFileSync(lockFile, "someone-else");
+  });
+  assert.equal(fs.readFileSync(lockFile, "utf8"), "someone-else");
+  fs.rmSync(lockFile);
 });
 
 test("XClient works against any async Store implementation", async () => {

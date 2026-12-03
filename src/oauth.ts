@@ -10,6 +10,12 @@ export interface TokenResponse {
   scope?: string;
 }
 
+/**
+ * Upper bound for one call to X's token endpoint. It must stay well under the file store's
+ * stale-lock age, so a slow X answer can't let a second process reuse the same refresh token.
+ */
+export const OAUTH_TIMEOUT_MS = 15_000;
+
 const b64url = (b: Buffer) =>
   b.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
@@ -60,6 +66,7 @@ async function oauthPost(
     method: "POST",
     headers,
     body: new URLSearchParams({ ...params, client_id: clientId }),
+    signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
   });
   const body = await parseBody(r);
   if (!r.ok) {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -32,6 +33,8 @@ export interface PendingAuth {
 }
 
 const LOCK_STALE_MS = 30_000;
+/** While a lock is held its file is touched this often, so a long holder never looks stale. */
+const LOCK_HEARTBEAT_MS = 5_000;
 
 export const accountKey = (name: string) => name.trim().replace(/^@/, "").toLowerCase();
 
@@ -49,6 +52,12 @@ export interface Store {
    * so two concurrent refreshes of the same account would invalidate each other.
    */
   withLock<T>(fn: () => Promise<T>): Promise<T>;
+  /**
+   * Optional: refresh an account's access token inside the store itself and return the new one
+   * (same contract as refreshStoredAccount in client.ts). Stores whose callers can be cancelled
+   * mid-request implement it so a rotated refresh token is never lost between X and the store.
+   */
+  refreshAccount?(key: string, seenAccessToken: string, force: boolean): Promise<string>;
 }
 
 /** File-backed token store. Files are 0600 inside a 0700 directory; writes are atomic renames. */
@@ -83,11 +92,12 @@ export class FileStore implements Store {
   /** Cross-process mutex (lock file next to tokens.json), so several MCP processes can share one store. */
   async withLock<T>(fn: () => Promise<T>): Promise<T> {
     this.ensureDir();
+    const owner = `${process.pid}:${crypto.randomUUID()}`;
     const deadline = Date.now() + 20_000;
     for (;;) {
       try {
         const fd = fs.openSync(this.lockFile, "wx", 0o600);
-        fs.writeSync(fd, String(process.pid));
+        fs.writeSync(fd, owner);
         fs.closeSync(fd);
         break;
       } catch (e: any) {
@@ -104,10 +114,27 @@ export class FileStore implements Store {
         await new Promise((r) => setTimeout(r, 100));
       }
     }
+    // Keep the lock fresh while fn runs (a token refresh can take a while), so no other process
+    // treats it as abandoned and refreshes with the same single-use refresh token.
+    const heartbeat = setInterval(() => {
+      try {
+        const now = new Date();
+        fs.utimesSync(this.lockFile, now, now);
+      } catch {
+        // The lock file is gone; the release below copes with that.
+      }
+    }, LOCK_HEARTBEAT_MS);
+    heartbeat.unref();
     try {
       return await fn();
     } finally {
-      fs.rmSync(this.lockFile, { force: true });
+      clearInterval(heartbeat);
+      // Only remove the lock if it is still ours.
+      try {
+        if (fs.readFileSync(this.lockFile, "utf8") === owner) fs.rmSync(this.lockFile, { force: true });
+      } catch {
+        // Already removed.
+      }
     }
   }
 
